@@ -1,9 +1,9 @@
-const CACHE_NAME = 'lector-shell-v5';
+const CACHE_NAME = 'lector-shell-v6';
 const APP_SHELL = [
     './',
     './index.html',
-    './styles.css?v=6',
-    './app.js?v=6',
+    './styles.css?v=7',
+    './app.js?v=7',
     './manifest.json',
     './icon-192.png',
     './icon-512.png'

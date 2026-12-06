@@ -2,6 +2,8 @@
  * Reúsa el motor de WalkPlayer (reproducción en segundo plano iOS, Media Session,
  * memoria de posición) y añade lecturas con resaltado y doble-toque para saltar.
  *
+ * v7: las marcas se guardan aparte del audio (marcar ya no reescribe el audio
+ *     y no cierra la app en iOS); recuperación automática si el audio falla.
  * v6: la biblioteca se puede reordenar («⇅ Ordenar»); ese orden es el de reproducción.
  * v5: posición recordada POR CADA audio, avance visible en la biblioteca,
  *     reemplazo de lecturas regeneradas, más velocidades, ±15 s en la pantalla
@@ -91,6 +93,14 @@ function putItemInDB(record) {
     });
 }
 
+function getItemFromDB(id) {
+    return new Promise((resolve, reject) => {
+        const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).get(id);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+    });
+}
+
 function getAllItemsFromDB() {
     return new Promise((resolve, reject) => {
         const request = db.transaction(STORE_NAME, 'readonly').objectStore(STORE_NAME).getAll();
@@ -139,6 +149,22 @@ function resumeTimeFor(track) {
     const pos = positions[track.id];
     if (!pos || isDone(track)) return 0;
     return pos.t || 0;
+}
+
+/* ------------------- Marcas (guardadas APARTE del audio) ---------------
+ * Antes las marcas iban dentro del registro de IndexedDB junto con el audio, y
+ * marcar reescribía el audio completo mientras sonaba: en iOS eso invalidaba el
+ * archivo en reproducción (la app se cerraba y luego «No se pudo leer este
+ * archivo»). Ahora viven en localStorage y marcar nunca toca el audio. */
+const MARKS_KEY = 'lector_marks';  // { [id]: [{ i, t }] }
+
+function loadMarksStore() {
+    try { return JSON.parse(localStorage.getItem(MARKS_KEY)) || {}; } catch (_) { return {}; }
+}
+let marksStore = loadMarksStore();
+
+function saveMarksStore() {
+    try { localStorage.setItem(MARKS_KEY, JSON.stringify(marksStore)); return true; } catch (_) { return false; }
 }
 
 /* ------------------------ Orden de la biblioteca ----------------------- */
@@ -263,7 +289,10 @@ function syncPlaybackUI() {
 function persistCurrentPosition() {
     const track = currentTrack();
     if (!track || !Number.isFinite(audioPlayer.currentTime)) return;
-    const d = Number.isFinite(audioPlayer.duration) ? audioPlayer.duration : trackDuration(track);
+    // Si el audio no llegó a cargar (p. ej. tras un error), no pisar la posición
+    // guardada con 0:00.
+    if (!Number.isFinite(audioPlayer.duration) || audioPlayer.duration <= 0) return;
+    const d = audioPlayer.duration;
     positions[track.id] = { t: audioPlayer.currentTime, d };
     savePositions();
     localStorage.setItem('lector_lastTrackId', track.id);
@@ -373,7 +402,14 @@ function showReaderFor(track) {
 
 /* -------------------------- Frases marcadas --------------------------- */
 function getMarks(track) {
-    return isLectura(track) && Array.isArray(track.marks) ? track.marks : [];
+    if (!isLectura(track)) return [];
+    if (Object.prototype.hasOwnProperty.call(marksStore, track.id)) return marksStore[track.id];
+    return Array.isArray(track.marks) ? track.marks : [];   // marcas de versiones anteriores
+}
+
+function setMarks(track, marks) {
+    marksStore[track.id] = marks;
+    if (!saveMarksStore()) showStatus('No se pudo guardar la marca.', true);
 }
 
 function renderMarks() {
@@ -421,16 +457,7 @@ function renderMarks() {
     });
 }
 
-async function saveTrackRecord(track) {
-    try {
-        await putItemInDB(track);
-    } catch (error) {
-        console.error('Save failed:', error);
-        showStatus('No se pudo guardar el cambio.', true);
-    }
-}
-
-async function markCurrentSentence() {
+function markCurrentSentence() {
     const track = currentTrack();
     if (!currentSentences || !isLectura(track)) return;
     let idx = findSentenceAt(audioPlayer.currentTime);
@@ -443,19 +470,17 @@ async function markCurrentSentence() {
     }
     marks.push({ i: idx, t: currentSentences[idx].t });
     marks.sort((a, b) => a.i - b.i);
-    track.marks = marks;
-    await saveTrackRecord(track);
+    setMarks(track, marks);
     renderMarks();
     markBtn.classList.add('flash');
     setTimeout(() => markBtn.classList.remove('flash'), 400);
     showStatus(`★ Marcada (${marks.length}).`);
 }
 
-async function removeMark(idx) {
+function removeMark(idx) {
     const track = currentTrack();
     if (!isLectura(track)) return;
-    track.marks = getMarks(track).filter((m) => m.i !== idx);
-    await saveTrackRecord(track);
+    setMarks(track, getMarks(track).filter((m) => m.i !== idx));
     renderMarks();
 }
 
@@ -724,6 +749,8 @@ async function deleteTrack(track) {
         await deleteItemFromDB(track.id);
         delete positions[track.id];
         savePositions();
+        delete marksStore[track.id];
+        saveMarksStore();
         if (deletingCurrent) {
             resetPlayer();
             localStorage.removeItem('lector_lastTrackId');
@@ -810,8 +837,10 @@ async function importLectura(file) {
     if (existing) {
         // Lectura regenerada: reemplaza el audio, conserva el lugar en la lista y las marcas.
         record.id = existing.id;
-        record.marks = remapMarks(existing.marks, record.sentences);
+        const keptMarks = remapMarks(getMarks(existing), record.sentences);
         await putItemInDB(record);
+        marksStore[existing.id] = keptMarks;
+        saveMarksStore();
         delete positions[existing.id];
         savePositions();
         return 'replaced';
@@ -946,7 +975,43 @@ audioPlayer.addEventListener('timeupdate', () => {
     if (Math.abs(current - lastSavedPosition) >= POSITION_SAVE_INTERVAL) persistCurrentPosition();
 });
 audioPlayer.addEventListener('ended', handleEnded);
-audioPlayer.addEventListener('error', () => { syncPlaybackUI(); showStatus('No se pudo leer este archivo.', true); });
+
+/* Si el audio no se puede leer (en iOS pasa a veces tras cerrarse la app),
+ * se vuelve a leer de la biblioteca y se retoma donde ibas, sin tener que
+ * cerrar y abrir la app. Hasta 2 intentos. */
+let recoveryTries = 0;
+async function recoverAudio() {
+    const track = currentTrack();
+    if (!track || !audioPlayer.getAttribute('src')) return;
+    if (recoveryTries >= 2) {
+        syncPlaybackUI();
+        showStatus('No se pudo leer este archivo. Cierra y vuelve a abrir la app.', true);
+        return;
+    }
+    recoveryTries += 1;
+    const resumeAt = positions[track.id]?.t || 0;
+    showStatus('Recuperando el audio…');
+    await new Promise((r) => setTimeout(r, 500 * recoveryTries));
+    try {
+        const fresh = await getItemFromDB(track.id);
+        if (!fresh || !fresh.data) throw new Error('registro no encontrado');
+        // Copia en memoria: no depende del archivo interno que iOS pudo invalidar.
+        const buf = await fresh.data.arrayBuffer();
+        fresh.data = new Blob([buf], { type: fresh.data.type || 'audio/mpeg' });
+        const idx = tracks.findIndex((t) => t.id === track.id);
+        if (idx < 0) return;
+        tracks[idx] = fresh;
+        loadTrack(idx, resumeAt);
+    } catch (error) {
+        console.error('Recovery failed:', error);
+        recoverAudio();
+    }
+}
+audioPlayer.addEventListener('error', recoverAudio);
+audioPlayer.addEventListener('loadedmetadata', () => {
+    if (recoveryTries > 0) showStatus('Audio recuperado ✓');
+    recoveryTries = 0;
+});
 
 clearDbBtn.addEventListener('click', async () => {
     if (!confirm('¿Borrar TODA la biblioteca (audios y lecturas)?')) return;
@@ -956,6 +1021,8 @@ clearDbBtn.addEventListener('click', async () => {
         resetPlayer();
         positions = {};
         savePositions();
+        marksStore = {};
+        saveMarksStore();
         localStorage.removeItem(ORDER_KEY);
         localStorage.removeItem('lector_lastTrackId');
         renderPlaylist();
